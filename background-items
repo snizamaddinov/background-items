@@ -1,0 +1,403 @@
+#!/usr/bin/python3
+import argparse
+import os
+import plistlib
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+
+class BackgroundItem:
+    SERVICE_KINDS = ('agent', 'daemon', 'login item')
+    HIDDEN_KINDS = ('developer', 'dock tile', 'quicklook', 'spotlight')
+    LAUNCHD_FOLDERS = ('LaunchAgents', 'LaunchDaemons')
+
+    def __init__(self, uid):
+        self.uid = uid
+        self.name = ''
+        self.developer = ''
+        self.kind = ''
+        self.disposition = []
+        self.identifier = ''
+        self.url = ''
+        self.executable = ''
+        self.bundle_id = ''
+        self.parent = ''
+        self.parent_missing = False
+
+    @property
+    def label(self):
+        return re.sub(r'^\d+\.', '', self.identifier)
+
+    @property
+    def path(self):
+        if not self.url.startswith('file://'):
+            return None
+        return Path(unquote(urlparse(self.url).path))
+
+    @property
+    def is_service(self):
+        return any(kind in self.kind for kind in self.SERVICE_KINDS)
+
+    @property
+    def is_hidden(self):
+        return any(kind in self.kind for kind in self.HIDDEN_KINDS)
+
+    @property
+    def domain(self):
+        return 'system' if 'daemon' in self.kind else f'gui/{self.uid}'
+
+    @property
+    def service_target(self):
+        return f'{self.domain}/{self.label}'
+
+    @property
+    def allowed(self):
+        return 'allowed' in self.disposition
+
+    @property
+    def has_removable_plist(self):
+        path = self.path
+        return (
+            self.kind.startswith('legacy')
+            and path is not None
+            and path.parent.name in self.LAUNCHD_FOLDERS
+        )
+
+    @property
+    def missing(self):
+        path = self.path
+        if path is not None and ('/.Trash/' in str(path) or not path.exists()):
+            return True
+        return self.executable.startswith('/') and not Path(self.executable).exists()
+
+    def matches(self, pattern):
+        pattern = pattern.lower()
+        fields = (self.name, self.developer, self.identifier, self.url, self.executable, self.bundle_id)
+        return any(pattern in value.lower() for value in fields)
+
+
+class BtmDump:
+    RECORD_HEADER = re.compile(r'Records for UID (-?\d+)')
+    ITEM_HEADER = re.compile(r'^\s*#\d+:\s*$')
+    FIELD = re.compile(r'^\s*([A-Za-z. ]+?):\s(.*)$')
+    FIELD_NAMES = {
+        'Name': 'name',
+        'Developer Name': 'developer',
+        'Type': 'kind',
+        'Identifier': 'identifier',
+        'URL': 'url',
+        'Executable Path': 'executable',
+        'Bundle Identifier': 'bundle_id',
+        'Parent Identifier': 'parent',
+    }
+
+    def __init__(self, user_uid):
+        self.user_uid = user_uid
+
+    def load(self):
+        result = subprocess.run(['sfltool', 'dumpbtm'], capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit(f'macOS did not return the background items: {result.stderr.strip()}')
+        items = self.parse(result.stdout)
+        unique = {}
+        for item in items:
+            unique.setdefault((item.identifier, item.domain), item)
+        return list(unique.values())
+
+    def parse(self, output):
+        items = []
+        record_uid = None
+        current = None
+        for line in output.splitlines():
+            header = self.RECORD_HEADER.search(line)
+            if header:
+                record_uid = int(header.group(1))
+                current = None
+                continue
+            if self.ITEM_HEADER.match(line):
+                if record_uid in (self.user_uid, 0, -2):
+                    current = BackgroundItem(self.user_uid if record_uid <= 0 else record_uid)
+                    items.append(current)
+                else:
+                    current = None
+                continue
+            field_match = self.FIELD.match(line)
+            if current is None or not field_match:
+                continue
+            key, value = field_match.group(1).strip(), field_match.group(2).strip()
+            if key == 'Disposition':
+                current.disposition = re.findall(r'[\w ]+', value.split(']')[0])
+                current.disposition = [word.strip() for word in current.disposition]
+            elif key == 'Type':
+                current.kind = re.sub(r'\s*\(0x[0-9a-f]+\)$', '', value)
+            elif key in self.FIELD_NAMES:
+                setattr(current, self.FIELD_NAMES[key], '' if value == '(null)' else value)
+        return items
+
+
+class Launchctl:
+    def __init__(self):
+        self.disabled_cache = {}
+
+    @staticmethod
+    def run(*args):
+        return subprocess.run(['launchctl', *args], capture_output=True, text=True)
+
+    def is_disabled(self, item):
+        if item.domain not in self.disabled_cache:
+            output = self.run('print-disabled', item.domain).stdout
+            self.disabled_cache[item.domain] = {
+                label for label, state in re.findall(r'"(.+?)" => (\w+)', output)
+                if state in ('disabled', 'true')
+            }
+        return item.label in self.disabled_cache[item.domain]
+
+    def stop_and_disable(self, item):
+        self.run('bootout', item.service_target)
+        return self.run('disable', item.service_target)
+
+    def enable_and_start(self, item):
+        result = self.run('enable', item.service_target)
+        path = item.path
+        if item.has_removable_plist and path.exists() and path.stat().st_size > 0:
+            self.run('bootstrap', item.domain, str(path))
+        return result
+
+
+class LaunchdFolders:
+    def __init__(self, user_uid):
+        home = Path(pwd.getpwuid(user_uid).pw_dir)
+        self.user_uid = user_uid
+        self.folders = (
+            (home / 'Library/LaunchAgents', 'legacy agent'),
+            (Path('/Library/LaunchAgents'), 'legacy agent'),
+            (Path('/Library/LaunchDaemons'), 'legacy daemon'),
+        )
+
+    def unregistered_items(self, known_items):
+        known_paths = {item.path for item in known_items if item.path}
+        items = []
+        for folder, kind in self.folders:
+            for plist_path in sorted(folder.glob('*.plist')):
+                if plist_path not in known_paths:
+                    items.append(self.item_from_plist(plist_path, kind))
+        return items
+
+    def item_from_plist(self, plist_path, kind):
+        item = BackgroundItem(self.user_uid)
+        item.kind = kind
+        item.disposition = None
+        item.url = plist_path.as_uri()
+        item.identifier = plist_path.stem
+        try:
+            with plist_path.open('rb') as handle:
+                content = plistlib.load(handle)
+            item.identifier = content.get('Label', plist_path.stem)
+            arguments = content.get('ProgramArguments') or [content.get('Program', '')]
+            item.executable = arguments[0] or ''
+        except Exception:
+            pass
+        item.name = item.identifier
+        return item
+
+
+class RemovedPlists:
+    ROOT = Path('/Library/Application Support/background-items/removed')
+
+    def __init__(self):
+        self.folder = self.ROOT / time.strftime('%Y-%m-%d_%H-%M-%S')
+
+    def store(self, path):
+        destination = self.folder / path.relative_to('/')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(path, destination)
+        return destination
+
+
+class BackgroundItemsTool:
+    LOCK_FLAG = 'uchg'
+
+    def __init__(self):
+        self.user_uid = int(os.environ.get('SUDO_UID', os.getuid()))
+        self.launchctl = Launchctl()
+        self.items = BtmDump(self.user_uid).load()
+        self.items += LaunchdFolders(self.user_uid).unregistered_items(self.items)
+        missing_ids = {item.identifier for item in self.items if item.missing}
+        for item in self.items:
+            item.parent_missing = item.parent in missing_ids
+
+    def select(self, patterns, include_missing=False):
+        selected = [
+            item for item in self.items
+            if any(item.matches(pattern) for pattern in patterns)
+            or (include_missing and item.missing and item.has_removable_plist)
+        ]
+        parent_ids = {item.identifier for item in selected}
+        selected += [item for item in self.items if item.parent in parent_ids and item not in selected]
+        return [item for item in selected if item.is_service]
+
+    def status_of(self, item):
+        if item.disposition is None:
+            flags = ['unlisted']
+        else:
+            flags = ['allowed' if item.allowed else 'blocked']
+        if item.is_service and self.launchctl.is_disabled(item):
+            flags.append('disabled')
+        if item.missing or item.parent_missing:
+            flags.append('MISSING')
+        return ','.join(flags)
+
+    def print_items(self, items):
+        rows = [('STATUS', 'TYPE', 'NAME', 'LABEL', 'LOCATION')]
+        for item in items:
+            location = str(item.path) if item.path else unquote(item.executable or item.url)
+            rows.append((self.status_of(item), item.kind, item.name, item.label, location))
+        widths = [max(len(row[index]) for row in rows) for index in range(4)]
+        for row in rows:
+            print('  '.join(value.ljust(width) for value, width in zip(row, widths)) + '  ' + row[4])
+
+    def list(self, show_all, only_missing):
+        items = [item for item in self.items if show_all or not item.is_hidden]
+        if only_missing:
+            items = [item for item in items if item.missing or item.parent_missing]
+        items.sort(key=lambda item: (item.name.lower(), item.kind))
+        self.print_items(items)
+
+    def confirm(self, items, action, assume_yes):
+        if not items:
+            print('Nothing matched. Run "list" to see the available items.')
+            return False
+        self.print_items(items)
+        if assume_yes:
+            return True
+        answer = input(f'\n{action} these {len(items)} item(s)? [y/N] ')
+        return answer.strip().lower() in ('y', 'yes')
+
+    def disable(self, patterns, assume_yes):
+        items = self.select(patterns)
+        if not self.confirm(items, 'Disable', assume_yes):
+            return
+        for item in items:
+            result = self.launchctl.stop_and_disable(item)
+            self.report(item, 'disabled', result)
+
+    def enable(self, patterns, assume_yes):
+        items = self.select(patterns)
+        if not self.confirm(items, 'Enable', assume_yes):
+            return
+        for item in items:
+            if item.has_removable_plist:
+                self.unlock(item.path)
+            result = self.launchctl.enable_and_start(item)
+            self.report(item, 'enabled', result)
+
+    def remove(self, patterns, include_missing, lock, assume_yes):
+        items = self.select(patterns, include_missing)
+        if not self.confirm(items, 'Remove', assume_yes):
+            return
+        removed_plists = RemovedPlists()
+        for item in items:
+            if not item.has_removable_plist:
+                result = self.launchctl.stop_and_disable(item)
+                self.report(item, 'disabled (its plist lives inside the app bundle, delete the app to remove it)', result)
+                continue
+            self.launchctl.run('bootout', item.service_target)
+            self.unlock(item.path)
+            backup = removed_plists.store(item.path) if os.path.lexists(item.path) else None
+            if lock:
+                self.launchctl.run('disable', item.service_target)
+                self.lock(item.path)
+                print(f'removed and locked  {item.path}')
+            else:
+                print(f'removed  {item.path}')
+            if backup:
+                print(f'  backup: {backup}')
+        print('\nRun "reset" and reboot if removed items still show up in System Settings.')
+
+    def lock(self, path):
+        path.touch()
+        os.chown(path, 0, 0)
+        subprocess.run(['chflags', self.LOCK_FLAG, str(path)], check=True)
+
+    def unlock(self, path):
+        if path.exists() and path.stat().st_size == 0:
+            subprocess.run(['chflags', 'no' + self.LOCK_FLAG, str(path)], check=True)
+            path.unlink()
+
+    @staticmethod
+    def report(item, action, result):
+        if result.returncode == 0:
+            print(f'{action}  {item.service_target}')
+        else:
+            print(f'failed  {item.service_target}: {result.stderr.strip() or result.stdout.strip()}')
+
+    @staticmethod
+    def reset(assume_yes):
+        print('This clears the whole "Allow in the Background" database, including stale entries of deleted apps.')
+        print('Apps that are still installed will register their items again and macOS may notify you about them.')
+        if not assume_yes and input('Continue? [y/N] ').strip().lower() not in ('y', 'yes'):
+            return
+        subprocess.run(['sfltool', 'resetbtm'], check=True)
+        print('Done. Reboot to finish the reset.')
+
+
+class Cli:
+    ROOT_COMMANDS = ('disable', 'enable', 'remove', 'reset')
+
+    @staticmethod
+    def build_parser():
+        parser = argparse.ArgumentParser(description='Manage the macOS "Allow in the Background" items.')
+        parser.add_argument('--version', action='version', version='%(prog)s 1.0.0')
+        commands = parser.add_subparsers(dest='command', required=True)
+
+        list_parser = commands.add_parser('list', help='list background items')
+        list_parser.add_argument('--all', action='store_true', help='also show developer and dock tile entries')
+        list_parser.add_argument('--missing', action='store_true', help='only show items whose files are gone')
+
+        for name, help_text in (('disable', 'stop items and keep them disabled'), ('enable', 'undo disable or lock')):
+            command = commands.add_parser(name, help=help_text)
+            command.add_argument('patterns', nargs='+', help='case-insensitive text matched against name, label, path')
+            command.add_argument('-y', '--yes', action='store_true')
+
+        remove_parser = commands.add_parser('remove', help='stop items and move their launchd plists to a backup folder')
+        remove_parser.add_argument('patterns', nargs='*')
+        remove_parser.add_argument('--missing', action='store_true', help='also remove plists whose app is gone')
+        remove_parser.add_argument('--lock', action='store_true', help='leave a locked placeholder so the app cannot recreate it')
+        remove_parser.add_argument('-y', '--yes', action='store_true')
+
+        reset_parser = commands.add_parser('reset', help='reset the whole background items database')
+        reset_parser.add_argument('-y', '--yes', action='store_true')
+        return parser
+
+    def run(self):
+        parser = self.build_parser()
+        args = parser.parse_args()
+        if args.command in self.ROOT_COMMANDS and os.geteuid() != 0:
+            sys.exit(f'"{args.command}" needs root, run it with sudo.')
+        if any(not pattern.strip() for pattern in getattr(args, 'patterns', [])):
+            parser.error('patterns cannot be empty, an empty pattern would match every item')
+        if args.command == 'remove' and not args.patterns and not args.missing:
+            parser.error('remove needs at least one pattern or --missing')
+        if args.command == 'reset':
+            BackgroundItemsTool.reset(args.yes)
+            return
+
+        tool = BackgroundItemsTool()
+        if args.command == 'list':
+            tool.list(args.all, args.missing)
+        elif args.command == 'disable':
+            tool.disable(args.patterns, args.yes)
+        elif args.command == 'enable':
+            tool.enable(args.patterns, args.yes)
+        elif args.command == 'remove':
+            tool.remove(args.patterns, args.missing, args.lock, args.yes)
+
+
+if __name__ == '__main__':
+    Cli().run()
